@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shade Showdown</title>
+<link href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;600&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#2b1b47;color:#fff7ea;font:16px Fredoka,system-ui,sans-serif;text-align:center;overflow-x:hidden}
+main{max-width:720px;margin:auto;padding:16px}
+h1{font-size:2.6rem;margin:24px 0}
+input,button{font:inherit;padding:11px 16px;border-radius:12px;border:2px solid #fff7ea}
+button{background:#fff7ea;color:#2b1b47;font-weight:600;cursor:pointer;margin:4px}
+button:disabled{opacity:.4}
+input{background:transparent;color:inherit;width:min(100%,280px);margin:6px}
+.card{width:68px;height:100px;border-radius:12px;border:3px solid #fff7ea;color:#1d1030;font:600 1.5rem Fredoka,system-ui;display:inline-flex;flex-direction:column;align-items:center;justify-content:center;margin:4px;padding:0;flex:none}
+.card small{font-size:1rem}
+.r{background:#ff6b6b}.y{background:#ffd23f}.g{background:#2ec4b6}.b{background:#8ea2ff}
+.w{background:conic-gradient(#ff6b6b 25%,#ffd23f 0 50%,#2ec4b6 0 75%,#8ea2ff 0)}
+.back{background:repeating-linear-gradient(45deg,#6b4ba3 0 8px,#4a2f7a 0 16px);color:#fff}
+#players{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.p{padding:8px 12px;border-radius:20px;background:#453063}
+.p.on{background:#fff7ea;color:#2b1b47;animation:pulse 1s infinite alternate}
+#table{display:flex;justify-content:center;align-items:center;gap:24px;margin:24px 0}
+#pile .card{animation:pop .4s}
+#hand{display:flex;overflow-x:auto;padding:16px 4px;justify-content:safe center}
+#hand .card:not(:disabled){transform:translateY(-10px)}
+.fly{position:fixed;z-index:5;margin:0;pointer-events:none;transition:all .55s ease-in-out}
+#banner{position:fixed;top:40%;left:0;right:0;font-size:2.4rem;font-weight:600;text-shadow:0 3px 0 #000;pointer-events:none;opacity:0;z-index:6}
+#banner.show{animation:shout 1.4s}
+.bit{position:fixed;top:-12px;width:10px;height:16px;animation:fall 2.5s forwards}
+.hide{display:none!important}
+@keyframes pulse{to{transform:scale(1.08)}}
+@keyframes pop{from{transform:scale(1.5) rotate(20deg)}}
+@keyframes shout{0%{opacity:0;transform:scale(.3)}20%,75%{opacity:1;transform:scale(1)}100%{opacity:0}}
+@keyframes fall{to{transform:translateY(105vh) rotate(720deg)}}
+@media(prefers-reduced-motion:reduce){*{animation-duration:.01s!important;transition:none!important}}
+</style></head><body><main>
+<section id="start">
+<h1>Shade Showdown</h1>
+<input id="name" maxlength="14" placeholder="Your name"><br>
+<button id="host">Create a room</button><br>
+<input id="code" maxlength="5" placeholder="Room code"><br>
+<button id="join">Join room</button>
+<button id="resume" class="hide">Rejoin last room</button>
+<p id="msg" role="status"></p>
+</section>
+<section id="game" class="hide">
+<div>Room <b id="room"></b> <button id="share">Copy invite</button>
+<button id="mic">Turn mic on</button><button id="snd">Mute audio</button></div>
+<p id="net" role="status"></p><div id="players"></div>
+<div id="table"><button id="deck" class="card back">Draw</button><div id="pile"></div></div>
+<p id="info" role="status"></p>
+<button id="deal">Deal cards</button><button id="pass">Pass</button><button id="last"></button>
+<div id="hand"></div>
+</section></main><div id="banner"></div><div id="voices"></div>
+<script>
+const $=id=>document.getElementById(id), COL=['r','y','g','b'];
+const MARK={r:'●',y:'▲',g:'■',b:'◆',w:'★'}, CN={r:'coral',y:'yellow',g:'teal',b:'blue'};
+let net,isHost,me,code,root,view,mic,muted=false,actx,seen=0,lastHeard=0,lastView='',lastTick=Date.now(),dead=false;
+const out={},inn={},last={};
+const store={get:k=>{try{return JSON.parse(localStorage.getItem(k))}catch(e){return null}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let S={players:[],hands:{},deck:[],top:null,color:null,turn:0,dir:1,on:false,drawn:false,exposed:null,info:'Waiting for players',ev:null,n:0};
+
+/* ---------- connection: all game messages go through a relay ---------- */
+const pub=(to,m)=>net.publish(root+to,JSON.stringify(m));
+function start(host){
+  const name=$('name').value.trim();code=$('code').value.trim().toUpperCase();
+  const old=store.get('shade-last');
+  if(host)code=Math.random().toString(36).slice(2,7).toUpperCase();
+  if(!name||code.length!==5){$('msg').textContent=name?'Enter the 5-character room code.':'Enter your name first.';return}
+  const back=!host&&old&&old.code===code;
+  connect(name,back?old.host:host,back?old.pid:Math.random().toString(36).slice(2,12));
+}
+function connect(name,host,pid){
+  actx=new (window.AudioContext||window.webkitAudioContext)();
+  isHost=host;me=pid;root='shadeshowdown/v2/'+code+'/';
+  $('msg').textContent='Connecting…';$('host').disabled=$('join').disabled=$('resume').disabled=true;
+  if(host){
+    const saved=store.get('shade-state-'+code);
+    if(saved){S=saved;S.players.forEach(p=>last[p.id]=Date.now())}
+    else S.players.push({id:me,name});
+  }
+  store.set('shade-last',{name,code,pid,host});
+  net=mqtt.connect('wss://broker.emqx.io:8084/mqtt',{reconnectPeriod:2000,connectTimeout:8000,keepalive:20});
+  net.on('connect',()=>{
+    net.subscribe(isHost?[root+'p/'+me,root+'h']:root+'p/'+me,()=>{
+      if(isHost){enter();sync()}else pub('h',{type:'hello',id:me,name});
+    });
+  });
+  net.on('message',(topic,data)=>{
+    if(dead)return;
+    let m;try{m=JSON.parse(data)}catch(e){return}
+    if(m.type==='offer')answer(m);
+    else if(m.type==='answer')out[m.from]?.setRemoteDescription(m.sdp).catch(()=>{});
+    else if(topic===root+'h')hostGot(m);
+    else if(m.kicked){end('The host removed you from the room.')}
+    else if(m.full){end('That room is full or a round is in progress.')}
+    else{lastHeard=Date.now();enter();render(m)}
+  });
+  net.on('offline',()=>status('Connection lost. Reconnecting…'));
+  setInterval(tick,3000);
+  setTimeout(()=>{if(!view)$('msg').textContent='No reply yet. Check the code and that the host has the game open.'},12000);
+}
+function status(t){$('net').textContent=t;$('msg').textContent=t}
+function enter(){$('start').classList.add('hide');$('game').classList.remove('hide')}
+function end(t){dead=true;net.end(true);mic?.getTracks().forEach(x=>x.stop());Object.values({...out}).concat(Object.values(inn)).forEach(c=>c.close());$('voices').replaceChildren();enter();$('game').textContent=t+' Reload the page to start again.'}
+function hostGot(m){
+  if(typeof m.id!=='string')return;
+  if(S.banned?.includes(m.id))return pub('p/'+m.id,{kicked:true});
+  const known=S.players.some(p=>p.id===m.id);
+  if(!known){
+    if(m.type!=='hello')return;
+    if(S.on||S.players.length>=8)return pub('p/'+m.id,{full:true});
+    S.players.push({id:m.id,name:String(m.name).slice(0,14)});
+  }
+  last[m.id]=Date.now();
+  if(m.type==='hello')sync();else if(m.type!=='ping')act(m.id,m);
+}
+const away=id=>id!==me&&Date.now()-(last[id]||0)>10000;
+function tick(){
+  if(dead||!net.connected)return;
+  if(!isHost){
+    pub('h',{type:view?'ping':'hello',id:me,name:$('name').value.trim()});
+    status(view&&Date.now()-lastHeard>10000?'Waiting for the host to reconnect…':'');
+  }else{
+    status('');
+    if(Date.now()-lastTick>8000)S.players.forEach(p=>last[p.id]=Date.now());
+    const t=S.players[S.turn]?.id;
+    if(S.on&&t!==me&&Date.now()-(last[t]||0)>30000)act(t,{type:S.drawn?'pass':'draw',n:S.n});
+    sync();
+  }
+  lastTick=Date.now();callAll();
+}
+function kick(id){
+  const p=S.players.find(q=>q.id===id);
+  if(!p||!confirm('Remove '+p.name+' from the room?'))return;
+  (S.banned||=[]).push(id);pub('p/'+id,{kicked:true});leave(id);
+}
+function leave(id){
+  const i=S.players.findIndex(p=>p.id===id);if(i<0)return;
+  const cur=S.players[S.turn]?.id;
+  S.deck.unshift(...(S.hands[id]||[]));delete S.hands[id];
+  if(S.exposed===id)S.exposed=null;
+  S.info=S.players[i].name+' was removed';S.players.splice(i,1);
+  if(cur===id){S.drawn=false;S.turn=(S.dir>0?i:i-1+S.players.length)%S.players.length}
+  else S.turn=Math.max(0,S.players.findIndex(p=>p.id===cur));
+  if(S.on&&S.players.length<2){S.on=false;S.info+='. Waiting for players'}
+  S.ev=null;S.n++;sync();
+}
+
+/* ---------- rules (host only) ---------- */
+const shuffle=a=>{for(let i=a.length-1;i>0;i--){const j=Math.random()*(i+1)|0;[a[i],a[j]]=[a[j],a[i]]}return a};
+function newDeck(){
+  const d=[];
+  COL.forEach(c=>['0',...[...'123456789','Skip','⇄','+2'].flatMap(v=>[v,v])].forEach(v=>d.push({c,v})));
+  for(let i=0;i<4;i++)d.push({c:'w',v:'Wild'},{c:'w',v:'+4'});
+  return shuffle(d);
+}
+function give(id,n){
+  for(let i=0;i<n;i++){
+    if(!S.deck.length)S.deck=shuffle(newDeck());
+    S.hands[id].push(S.deck.pop());
+  }
+}
+const step=(k=1)=>{const n=S.players.length;S.turn=(((S.turn+S.dir*k)%n)+n)%n};
+const fits=(c,color,top)=>c.c==='w'||c.c===color||c.v===top.v;
+function act(id,a){
+  const who=S.players.find(p=>p.id===id);if(!who)return;
+  if(a.type==='deal'){
+    if(id!==me||S.players.length<2)return;
+    S.deck=newDeck();S.hands={};S.players.forEach(p=>{S.hands[p.id]=[];give(p.id,7)});
+    let i=S.deck.findIndex(c=>c.c!=='w'&&c.v.length===1&&c.v!=='⇄');
+    S.top=S.deck.splice(i,1)[0];S.color=S.top.c;S.turn=0;S.dir=1;S.on=true;S.drawn=false;S.exposed=null;
+    S.info='Game on';return event('deal',id);
+  }
+  if(!S.on||(id!==me&&a.n!==S.n))return;
+  if(a.type==='last'){
+    const x=S.exposed;if(!x)return;S.exposed=null;
+    if(x===id){S.info=who.name+': last card!';return event('shout',id,'Last card!')}
+    give(x,2);S.info=who.name+' caught a missed call';return event('draw',x,'Caught! +2');
+  }
+  if(S.players[S.turn].id!==id)return;
+  const hand=S.hands[id];
+  if(a.type==='draw'&&!S.drawn){
+    S.exposed=null;give(id,1);S.info=who.name+' drew a card';
+    if(fits(hand[hand.length-1],S.color,S.top))S.drawn=true;else step();
+    return event('draw',id);
+  }
+  if(a.type==='pass'&&S.drawn){S.drawn=false;step();S.info=who.name+' passed';return event('pass',id)}
+  if(a.type!=='play')return;
+  const c=hand[a.i];
+  if(!c||!fits(c,S.color,S.top)||(S.drawn&&a.i!==hand.length-1)||(c.c==='w'&&!COL.includes(a.color)))return;
+  hand.splice(a.i,1);S.top=c;S.color=c.c==='w'?a.color:c.c;S.drawn=false;
+  S.exposed=hand.length===1?id:null;
+  S.info=who.name+' played '+c.v+(c.c==='w'?', now '+CN[a.color]:'');
+  let shout='';
+  if(!hand.length){S.on=false;S.info=who.name+' wins!';return event('win',id,who.name+' wins!',c)}
+  if(c.v==='⇄'){S.dir*=-1;shout='Reverse!';step(S.players.length===2?2:1)}
+  else if(c.v==='Skip'){shout='Skip!';step(2)}
+  else if(c.v==='+2'||c.v==='+4'){step();give(S.players[S.turn].id,+c.v[1]);shout=c.v+'!';step()}
+  else step();
+  event('play',id,shout,c);
+}
+function event(type,by,text,card){S.ev={n:++S.n,type,by,text,card};sync()}
+function sync(){
+  store.set('shade-state-'+code,S);
+  S.players.forEach(p=>{
+    const v={players:S.players.map(q=>({id:q.id,name:q.name,count:S.hands[q.id]?.length||0,away:away(q.id)})),
+      hand:S.hands[p.id]||[],top:S.top,color:S.color,turn:S.players[S.turn]?.id,on:S.on,drawn:S.drawn,exposed:S.exposed,info:S.info,ev:S.ev,n:S.n};
+    p.id===me?render(v):pub('p/'+p.id,v);
+  });
+}
+const send=a=>{
+  if(isHost)return act(me,a);
+  if(!net.connected)return status('Offline. Try again once reconnected.');
+  pub('h',{...a,id:me,n:view.n});
+};
+
+/* ---------- screen ---------- */
+function cardEl(c,tag='button'){
+  const e=document.createElement(tag);e.className='card '+c.c;
+  e.innerHTML=`${c.v}<small>${MARK[c.c]}</small>`;e.setAttribute('aria-label',(CN[c.c]||'wild')+' '+c.v);return e;
+}
+function render(v){
+  const j=JSON.stringify(v);if(j===lastView)return;lastView=j;view=v;const mine=v.on&&v.turn===me;
+  $('players').replaceChildren(...v.players.map(p=>{
+    const d=document.createElement('div');d.className='p'+(v.on&&v.turn===p.id?' on':'');d.dataset.id=p.id;
+    d.textContent=p.name+(p.id===me?' (you)':'')+', '+p.count+' cards'+(p.away?', offline':'');
+    if(isHost&&p.id!==me){const k=document.createElement('button');k.textContent='Kick';k.onclick=()=>kick(p.id);d.append(k)}
+    return d}));
+  $('pile').replaceChildren();if(v.top)$('pile').append(cardEl(v.top,'div'));
+  $('info').textContent=v.info+(v.on?'. Colour: '+CN[v.color]+' '+MARK[v.color]+(mine?'. Your turn!':''):'');
+  $('hand').replaceChildren(...v.hand.map((c,i)=>{
+    const e=cardEl(c);
+    e.disabled=!(mine&&fits(c,v.color,v.top)&&(!v.drawn||i===v.hand.length-1));
+    e.onclick=()=>c.c==='w'?pick(i):send({type:'play',i});return e}));
+  $('deck').disabled=!mine||v.drawn;
+  $('pass').classList.toggle('hide',!(mine&&v.drawn));
+  $('deal').classList.toggle('hide',!(isHost&&!v.on&&v.players.length>1));
+  $('last').classList.toggle('hide',!(v.on&&v.exposed));
+  $('last').textContent=v.exposed===me?'Call "Last card!"':'Catch them!';
+  if(v.ev&&v.ev.n!==seen){seen=v.ev.n;animate(v.ev)}
+  callAll();
+}
+function pick(i){
+  $('hand').replaceChildren(...COL.map(c=>{const e=cardEl({c,v:CN[c]});e.style.fontSize='1rem';e.onclick=()=>send({type:'play',i,color:c});return e}));
+  const back=document.createElement('button');back.textContent='Cancel';back.onclick=()=>render(view);$('hand').append(back);
+}
+
+/* ---------- animation and sound ---------- */
+function fly(el,from,to){
+  if(!from||!to)return;const a=from.getBoundingClientRect(),b=to.getBoundingClientRect();
+  el.classList.add('fly');el.style.left=a.left+'px';el.style.top=a.top+'px';document.body.append(el);
+  el.getBoundingClientRect();
+  Object.assign(el.style,{left:b.left+'px',top:b.top+'px',transform:'rotate(360deg)'});
+  setTimeout(()=>el.remove(),600);
+}
+function beep(...notes){
+  if(muted||!actx)return;actx.resume();
+  notes.forEach((f,i)=>{const o=actx.createOscillator(),g=actx.createGain(),t=actx.currentTime+i*.09;
+    o.frequency.value=f;g.gain.setValueAtTime(.12,t);g.gain.exponentialRampToValueAtTime(.001,t+.15);
+    o.connect(g).connect(actx.destination);o.start(t);o.stop(t+.16)});
+}
+function animate(e){
+  const chip=[...document.querySelectorAll('.p')].find(p=>p.dataset.id===e.by);
+  if(e.card){fly(cardEl(e.card,'div'),chip,$('pile'));beep(440,660)}
+  if(e.type==='draw'){const b=document.createElement('div');b.className='card back';fly(b,$('deck'),chip);beep(260)}
+  if(e.type==='deal'){document.querySelectorAll('.p').forEach((p,i)=>setTimeout(()=>{const b=document.createElement('div');b.className='card back';fly(b,$('deck'),p);beep(350)},i*150))}
+  if(e.text){const b=$('banner');b.textContent=e.text;b.classList.remove('show');b.offsetWidth;b.classList.add('show');beep(523,659,784)}
+  if(e.type==='win')for(let i=0;i<60;i++){const d=document.createElement('i');d.className='bit '+COL[i%4];
+    d.style.left=Math.random()*100+'vw';d.style.animationDelay=Math.random()+'s';document.body.append(d);setTimeout(()=>d.remove(),3600)}
+}
+
+/* ---------- voice: direct audio, set up through the relay ---------- */
+const ICE={iceServers:[{urls:'stun:stun.l.google.com:19302'}]};
+const gathered=pc=>new Promise(r=>{pc.onicegatheringstatechange=()=>pc.iceGatheringState==='complete'&&r();setTimeout(r,2500)});
+function callAll(){
+  if(!view)return;
+  const ids=view.players.map(p=>p.id);
+  for(const o of [out,inn])for(const id in o)if(!ids.includes(id)){o[id].close();delete o[id];document.getElementById('a'+id)?.remove()}
+  if(!mic||!net.connected)return;
+  ids.forEach(async id=>{
+    if(id===me)return;
+    const c=out[id];
+    if(c&&(c.connectionState==='connected'||Date.now()-c.at<12000))return;
+    c?.close();
+    const pc=out[id]=new RTCPeerConnection(ICE);pc.at=Date.now();
+    mic.getTracks().forEach(t=>pc.addTrack(t,mic));
+    await pc.setLocalDescription(await pc.createOffer());await gathered(pc);
+    pub('p/'+id,{type:'offer',from:me,sdp:pc.localDescription});
+  });
+}
+async function answer(m){
+  inn[m.from]?.close();
+  const pc=inn[m.from]=new RTCPeerConnection(ICE);
+  pc.ontrack=e=>hear(m.from,e.streams[0]);
+  try{
+    await pc.setRemoteDescription(m.sdp);await pc.setLocalDescription(await pc.createAnswer());await gathered(pc);
+    pub('p/'+m.from,{type:'answer',from:me,sdp:pc.localDescription});
+  }catch(e){}
+}
+function hear(id,stream){
+  let a=document.getElementById('a'+id);
+  if(!a){a=document.createElement('audio');a.id='a'+id;a.autoplay=true;$('voices').append(a)}
+  a.srcObject=stream;a.muted=muted;a.play().catch(()=>$('info').textContent='Tap "Mute audio" twice to hear voices.');
+}
+$('mic').onclick=async()=>{
+  try{
+    if(!mic){mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});callAll()}
+    else mic.getTracks().forEach(t=>t.enabled=!t.enabled);
+    $('mic').textContent=mic.getTracks()[0].enabled?'Mute mic':'Unmute mic';
+  }catch(e){$('info').textContent='Mic blocked. Allow it in your browser settings and use an https link.'}
+};
+$('snd').onclick=()=>{muted=!muted;document.querySelectorAll('audio').forEach(a=>{a.muted=muted;if(!muted)a.play().catch(()=>{})});$('snd').textContent=muted?'Unmute audio':'Mute audio'};
+$('host').onclick=()=>start(true);$('join').onclick=()=>start(false);
+$('deal').onclick=()=>send({type:'deal'});$('deck').onclick=()=>send({type:'draw'});
+$('pass').onclick=()=>send({type:'pass'});$('last').onclick=()=>send({type:'last'});
+$('share').onclick=()=>{const u=location.href.split('#')[0]+'#'+$('room').textContent;
+  navigator.clipboard.writeText(u).then(()=>$('share').textContent='Copied').catch(()=>$('info').textContent=u)};
+$('code').value=location.hash.slice(1,6);
+const prev=store.get('shade-last');
+if(prev){$('name').value=prev.name;$('resume').classList.remove('hide');
+  $('resume').onclick=()=>{code=prev.code;connect(prev.name,prev.host,prev.pid)}}
+</script></body></html>
